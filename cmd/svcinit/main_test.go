@@ -2,9 +2,12 @@ package main_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +20,20 @@ import (
 
 	svcinit "rules_itest/cmd/svcinit"
 )
+
+// Set when svcinit runs this binary as its test child. The child writes
+// svcinit's SVCCTL_PORT there and exits, so the parent test can find svcctl.
+const svcctlPortFileEnv = "SVCINIT_TEST_SVCCTL_PORT_FILE"
+
+func TestMain(m *testing.M) {
+	if path := os.Getenv(svcctlPortFileEnv); path != "" {
+		if err := os.WriteFile(path, []byte(os.Getenv("SVCCTL_PORT")), 0600); err != nil {
+			panic(err)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 const child = "//:child"
 
@@ -62,6 +79,106 @@ func TestRerunAfterSuccessfulBuild(t *testing.T) {
 	if !found || strings.Contains(before, launch) || strings.Count(after, launch) != 1 {
 		t.Fatalf("want one test launch after the successful build; got:\n%s", logs)
 	}
+}
+
+type reloadStatus struct {
+	Watching       bool   `json:"watching"`
+	BuildsStarted  int    `json:"builds_started"`
+	BuildsReloaded int    `json:"builds_reloaded"`
+	LastResult     string `json:"last_result"`
+}
+
+func TestReloadStatus(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), supervisorTimeout)
+	cmd := ibazelCommand(t, ctx)
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	defer func() {
+		cancel()
+		cmd.Wait()
+		if t.Failed() {
+			t.Logf("svcinit output:\n%s", output.String())
+		}
+	}()
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	portFile := filepath.Join(dir, "svcctl_port")
+	// Our own spec file, so the test can break it to make svcinit skip a reload.
+	specs := filepath.Join(dir, "specs.json")
+	if err := os.WriteFile(specs, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Later entries override ibazelCommand's.
+	cmd.Env = append(cmd.Env,
+		"SVCINIT_TEST_RLOCATION_PATH="+self,
+		"SVCINIT_SERVICE_SPECS_RLOCATION_PATH="+specs,
+		svcctlPortFileEnv+"="+portFile,
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	var port []byte
+	for len(port) == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("test child did not report SVCCTL_PORT")
+		}
+		time.Sleep(10 * time.Millisecond)
+		port, _ = os.ReadFile(portFile)
+	}
+	url := "http://127.0.0.1:" + string(port) + "/v0/reload"
+
+	// Send notifications, then poll /v0/reload as a client would.
+	expect := func(notifications string, want reloadStatus) {
+		t.Helper()
+		if _, err := io.WriteString(stdin, notifications); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			got := getReloadStatus(t, url)
+			if got == want {
+				return
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	expect("", reloadStatus{Watching: true})
+	// A build is pending as soon as iBazel announces it.
+	expect(svcinit.IBazelBuildStarted, reloadStatus{true, 1, 0, ""})
+	expect(svcinit.IBazelBuildFailed, reloadStatus{true, 1, 1, "FAILURE"})
+	expect(svcinit.IBazelBuildStarted+svcinit.IBazelBuildSucceeded, reloadStatus{true, 2, 2, "SUCCESS"})
+	// A successful build whose reload svcinit skips still resolves, as a failure.
+	if err := os.WriteFile(specs, []byte("not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	expect(svcinit.IBazelBuildStarted+svcinit.IBazelBuildSucceeded, reloadStatus{true, 3, 3, "FAILURE"})
+}
+
+func getReloadStatus(t *testing.T, url string) reloadStatus {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var status reloadStatus
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+		t.Fatal(err)
+	}
+	return status
 }
 
 // Return everything svcinit writes through the child's row in the timing report.

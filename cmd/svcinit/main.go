@@ -75,6 +75,7 @@ func main() {
 	ctx, cancelFunc := context.WithCancel(context.Background())
 	defer cancelFunc()
 
+	reloads := svcctl.NewReloadStatus(shouldHotReload)
 	builds := make(chan string)
 	buildReadErr := make(chan error, 1)
 	if shouldHotReload {
@@ -82,6 +83,10 @@ func main() {
 			scanner := bufio.NewScanner(os.Stdin)
 			scanner.Split(scanLinesKeepNewline)
 			for scanner.Scan() {
+				// Count a build on arrival, so it is pending before the loop gets to it.
+				if scanner.Text() == IBazelBuildStarted {
+					reloads.BuildStarted()
+				}
 				select {
 				case builds <- scanner.Text():
 				case <-ctx.Done():
@@ -167,7 +172,7 @@ func main() {
 
 	go func() {
 		defer listener.Close()
-		err := svcctl.Serve(ctx, listener, r, ports, servicesErrCh)
+		err := svcctl.Serve(ctx, listener, r, ports, servicesErrCh, reloads)
 		if err != nil {
 			log.Fatalf("svcctl.Serve: %v", err)
 		}
@@ -246,12 +251,16 @@ Runs:
 				panic(fmt.Errorf("reading iBazel notifications: %w", err))
 			case line := <-builds:
 				os.Stderr.WriteString(line)
+				if line == IBazelBuildFailed {
+					reloads.BuildReloaded(false)
+				}
 				if line != IBazelBuildSucceeded {
 					continue
 				}
 				serviceSpecs, err := readReloadSpecs(serviceSpecsPath, ports, svcctlPortStr)
 				if err != nil {
 					log.Printf("Skipping reload: %v", err)
+					reloads.BuildReloaded(false)
 					continue
 				}
 				if test.done != nil {
@@ -267,6 +276,7 @@ Runs:
 				start = time.Now()
 				criticalPath, err = r.UpdateSpecsAndRestart(serviceSpecs, servicesErrCh, []byte(line))
 				must(err)
+				reloads.BuildReloaded(true)
 				continue Runs
 			}
 		}

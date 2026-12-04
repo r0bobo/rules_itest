@@ -29,7 +29,7 @@ or `SO_REUSEADDR` on Windows. The option must be set before binding the service 
 # Service control
 
 The service manager exposes a HTTP server on `http://127.0.0.1:{SVCCTL_PORT}`. It can be used to
-start / stop services during a test run. There are currently 5 API endpoints available.
+start / stop services during a test run. There are currently 6 API endpoints available.
 All of them are GET requests:
 
 1. `/v0/healthcheck?service={label}`: Returns 200 if the service is healthy, 503 otherwise.
@@ -38,6 +38,12 @@ All of them are GET requests:
    You can optionally specify the signal to send to the service (valid values: SIGTERM and SIGKILL).
 4. `/v0/wait?service={label}`: Wait for the service to exit and returns the exit code in the body.
 5. `/v0/port?service={label}`: Returns the assigned port for the given label. May be a named port.
+6. `/v0/reload`: Returns the ibazel reload status as JSON, for example
+   `{"watching": true, "builds_started": 2, "last_build_started_at": "2026-01-02T15:04:05Z", "builds_reloaded": 2, "last_build_reloaded_at": "2026-01-02T15:04:07Z", "last_result": "SUCCESS"}`.
+   Without ibazel, `watching` is false; the timestamps are omitted until the first build.
+   `last_result` is `FAILURE` if the build failed or the services could not be reloaded and still run the previous build.
+   To wait for a saved change, poll until `builds_reloaded` equals `builds_started` and `last_build_started_at` is after the save.
+   For a `hot_reloadable` service, `SUCCESS` means it was sent the notification and is healthy, not that it finished reloading.
 
 In `bazel run` mode, the service manager will write the value of `SVCCTL_PORT` to `/tmp/svcctl_port`.
 This can be used in conjunction with the `/v0/port` API to let other tools interact with the managed services.

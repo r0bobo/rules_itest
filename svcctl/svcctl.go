@@ -4,12 +4,14 @@ package svcctl
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
@@ -209,12 +211,66 @@ func (p portHandler) handle(ctx context.Context, r *runner.Runner, _ chan error,
 	w.Write([]byte(port))
 }
 
-func Serve(ctx context.Context, listener net.Listener, r *runner.Runner, ports svclib.Ports, servicesErrCh chan error) error {
+// ReloadStatus tracks the builds iBazel announced and the ones svcinit has finished with.
+type ReloadStatus struct {
+	mu             sync.Mutex
+	watching       bool
+	started        int
+	lastStartedAt  time.Time
+	reloaded       int
+	lastReloadedAt time.Time
+	lastResult     string
+}
+
+func NewReloadStatus(watching bool) *ReloadStatus {
+	return &ReloadStatus{watching: watching}
+}
+
+func (s *ReloadStatus) BuildStarted() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.started++
+	s.lastStartedAt = time.Now()
+}
+
+// BuildReloaded records a completed build. ok is false if the build failed or its reload was skipped.
+func (s *ReloadStatus) BuildReloaded(ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloaded++
+	s.lastReloadedAt = time.Now()
+	s.lastResult = "FAILURE"
+	if ok {
+		s.lastResult = "SUCCESS"
+	}
+}
+
+func (s *ReloadStatus) handle(_ context.Context, _ *runner.Runner, _ chan error, w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	body, err := json.Marshal(struct {
+		Watching            bool      `json:"watching"`
+		BuildsStarted       int       `json:"builds_started"`
+		LastBuildStartedAt  time.Time `json:"last_build_started_at,omitzero"`
+		BuildsReloaded      int       `json:"builds_reloaded"`
+		LastBuildReloadedAt time.Time `json:"last_build_reloaded_at,omitzero"`
+		LastResult          string    `json:"last_result"`
+	}{s.watching, s.started, s.lastStartedAt, s.reloaded, s.lastReloadedAt, s.lastResult})
+	s.mu.Unlock()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(body)
+}
+
+func Serve(ctx context.Context, listener net.Listener, r *runner.Runner, ports svclib.Ports, servicesErrCh chan error, reloads *ReloadStatus) error {
 	mux := http.NewServeMux()
 	handle(ctx, mux, r, servicesErrCh, "GET /v0/healthcheck", handleHealthCheck)
 	handle(ctx, mux, r, servicesErrCh, "GET /v0/start", handleStart)
 	handle(ctx, mux, r, servicesErrCh, "GET /v0/kill", handleKill)
 	handle(ctx, mux, r, servicesErrCh, "GET /v0/wait", handleWait)
 	handle(ctx, mux, r, servicesErrCh, "GET /v0/port", portHandler{ports}.handle)
+	handle(ctx, mux, r, servicesErrCh, "GET /v0/reload", reloads.handle)
 	return http.Serve(listener, mux)
 }
